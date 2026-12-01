@@ -54,10 +54,10 @@ const ADD_DEVICE = gql`
       modelId: $modelId
       purchasedOn: $purchasedOn
     ) {
-      id
-      nickname
+      ...DeviceFields
     }
   }
+  ${DEVICE_FIELDS}
 `
 
 const UPDATE_DEVICE = gql`
@@ -103,6 +103,8 @@ const ALL_MODELS = gql`
       company
       product
       version
+      supportEndsOn
+      status
     }
   }
 `
@@ -140,6 +142,7 @@ function App() {
   const [editDevice, setEditDevice] = useState(EMPTY_DEVICE)
   const [isEditing, setIsEditing] = useState(false)
   const [isConfirmingDelete, setIsConfirmingDelete] = useState(false)
+  const [actionError, setActionError] = useState(null)
 
   const devicesQuery = useQuery(ALL_DEVICES)
   const ownersQuery = useQuery(ALL_OWNERS)
@@ -150,13 +153,40 @@ function App() {
   })
 
   const [addDevice, addDeviceResult] = useMutation(ADD_DEVICE, {
-    refetchQueries: [{ query: ALL_DEVICES }],
+    update(cache, { data }) {
+      cache.modify({
+        fields: {
+          allDevices(existing = []) {
+            const newRef = cache.writeFragment({
+              data: data.addDevice,
+              fragment: DEVICE_FIELDS,
+            })
+            return [...existing, newRef]
+          },
+          getDevicesByOwner(existing = [], { storeFieldName }) {
+            // only touch the list for this device's owner
+            if (!storeFieldName.includes(data.addDevice.owner.id)) return existing
+            const newRef = cache.writeFragment({
+              data: data.addDevice,
+              fragment: DEVICE_FIELDS,
+            })
+            return [...existing, newRef]
+          }
+        }
+      })
+    }
   })
-  const [updateDevice, updateDeviceResult] = useMutation(UPDATE_DEVICE, {
-    refetchQueries: [{ query: ALL_DEVICES }],
-  })
+  const [updateDevice, updateDeviceResult] = useMutation(UPDATE_DEVICE)
+
   const [deleteDevice, deleteDeviceResult] = useMutation(DELETE_DEVICE, {
-    refetchQueries: [{ query: ALL_DEVICES }],
+    update(cache, _result, { variables }) {
+      // Build the cache key for the device deleted
+      const key = cache.identify({ __typename: 'Device', id: variables.id })
+      // Removes the entry from the cache
+      cache.evict({ id: key }) 
+      // Removes any cached objects that nothing points to anymore
+      cache.gc()
+    }
   })
 
   function openDevice(device) {
@@ -203,14 +233,30 @@ function App() {
     }
   }
 
-  async function handleAddDevice(event) {
+  function handleAddDevice(event) {
     event.preventDefault()
-    await addDevice({
+    const owner = ownersQuery.data.allOwners.find(
+      (o) => o.id === newDevice.ownerId)
+    const model = modelsQuery.data.allModels.find(
+      (m) => m.id === newDevice.modelId)
+
+    addDevice({
       variables: {
         ...newDevice,
         purchasedOn: newDevice.purchasedOn || null,
       },
-    })
+      optimisticResponse: {
+        addDevice: {
+          __typename: 'Device',
+          id: `temp-${Date.now()}`,
+          nickname: newDevice.nickname,
+          purchasedOn: newDevice.purchasedOn || null,
+          owner,
+          model,
+        }
+      }
+    }).catch((error) => setActionError(`Could not add device: ${error.message}`))
+    
     closeAddModal()
   }
 
@@ -228,9 +274,12 @@ function App() {
     setIsEditing(false)
   }
 
-  async function handleDeleteDevice() {
-    const result = await deleteDevice({ variables: { id: selectedDevice.id } })
-    if (result.data.deleteDevice) closeDrawer()
+  function handleDeleteDevice() {
+    deleteDevice({ 
+      variables: { id: selectedDevice.id },
+      optimisticResponse: { deleteDevice: true },
+    }).catch((error) => setActionError(`Could not delete device: ${error.message}`))
+    closeDrawer()
   }
 
   if (loading) {
@@ -278,6 +327,13 @@ function App() {
       </header>
 
       <div className="page-content" id="top">
+        {actionError && (
+          <p className="form-error" role="alert">
+            {actionError}{' '}
+            <button type="button" onClick={() => setActionError(null)}>Dismiss</button>
+          </p>
+        )}
+
         <section className="dashboard-intro" aria-labelledby="page-title">
           <div>
             <p className="eyebrow">Your devices, one clear view</p>
