@@ -132,7 +132,7 @@ const resolvers = {
   Mutation: {
     addOwner: async (_, { name }, context) => context.Owner.create({ name}),
     updateOwner: async (_, { id, name }, context) => 
-      await context.Owner.findByIdAndUpdate(id, { name }, { new: true}),
+      await context.Owner.findByIdAndUpdate(id, { name }, { returnDocument: 'after', runValidators: true }),
     addModel: async (_, { company, product, version, supportEndsOn }, context) =>
       await context.Model.create({ company, product, version, supportEndsOn }),
     addDevice: async (_, { nickname, ownerId, modelId, purchasedOn }, context) => {
@@ -175,8 +175,7 @@ const resolvers = {
         update.modelId = modelId
       }
       
-      const device = context.Device.findByIdAndUpdate(id, update, { new: true})
-      return await device
+      return await context.Device.findByIdAndUpdate(id, update, { returnDocument: 'after', runValidators: true })
     }
   }
 }
