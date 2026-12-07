@@ -1,8 +1,12 @@
+import bcrypt from 'bcryptjs'
+import { GraphQLError } from 'graphql';
+import { getUserFromToken, signToken } from './src/auth.js';
 import 'dotenv/config'
 import mongoose from 'mongoose';
 import Owner from './src/models/Owner.js';
 import Model from './src/models/Model.js';
 import Device from './src/models/Device.js';
+import User from './src/models/User.js';
 import { ApolloServer } from "@apollo/server"; 
 import { startStandaloneServer } from '@apollo/server/standalone'
 
@@ -40,6 +44,13 @@ const typeDefs = `#graphql
     model: Model!
   }
 
+  type User {
+    id: ID!
+    email: String!
+    role: String!
+    owner: Owner!
+  }
+
   type Query {
     allOwners: [Owner!]!
     getOwner(id: ID!): Owner
@@ -49,6 +60,7 @@ const typeDefs = `#graphql
     getDevicesByOwner(ownerId: ID!): [Device!]!
     allModels: [Model!]!
     deviceCount: Int!
+    me: User
   }
 
   type Mutation {
@@ -74,6 +86,20 @@ const typeDefs = `#graphql
       modelId: ID
       purchasedOn: String
     ): Device
+    register(
+      name: String!
+      email: String!
+      password: String!
+    ): AuthPayload!
+    login(
+      email: String!,
+      password: String!
+    ): AuthPayload!
+  }
+
+  type AuthPayload {
+    token: String!
+    user: User!
   }
 `
 
@@ -176,6 +202,39 @@ const resolvers = {
       }
       
       return await context.Device.findByIdAndUpdate(id, update, { returnDocument: 'after', runValidators: true })
+    },
+    register: async (_, { name, email, password }, context) => {
+      const cleanEmail = email.trim().toLowerCase()
+
+      if (password.length < 8) {
+        throw new GraphQLError('Password must be at least 8 characters', {
+          extensions: { code: 'BAD_USER_INPUT'},
+        })
+      }
+
+      const existing = await context.User.findOne({ email: cleanEmail })
+      if (existing) {
+        throw new GraphQLError('That email is already registered', {
+          extensions: { code: 'BAD_USER_INPUT'},
+        })
+      }
+
+      const passwordHash = await bcrypt.hash(password, 10)
+      const owner = await context.Owner.create({ name })
+
+      let user
+      try {
+        user = await context.User.create({
+          email: cleanEmail,
+          passwordHash,
+          ownerId: owner.id,
+        })
+      } catch (err) {
+        await context.Owner.findByIdAndDelete(owner.id)
+        throw err
+      }
+
+      return { token: signToken(user), user }
     }
   }
 }
@@ -183,7 +242,10 @@ const resolvers = {
 const server = new ApolloServer({ typeDefs, resolvers })
 const { url } = await startStandaloneServer(server, {
   listen: { port:4000 },
-  context: async () => ({ Owner, Model, Device })
+  context: async ({ req }) => ({ 
+    Owner, Model, Device, User,
+    user: getUserFromToken(req.headers.authorization),
+  })
 })
 
 console.log(`Server ready at: ${url}`)
