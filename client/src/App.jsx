@@ -1,6 +1,8 @@
 import { gql } from '@apollo/client'
 import { useState } from 'react'
 import { useMutation, useQuery } from '@apollo/client/react'
+import Auth from './Auth.jsx'
+import { ME } from './queries'
 import './App.css'
 
 const DEVICE_FIELDS = gql`
@@ -144,6 +146,7 @@ function App() {
   const [isConfirmingDelete, setIsConfirmingDelete] = useState(false)
   const [actionError, setActionError] = useState(null)
 
+  const meQuery = useQuery(ME)
   const devicesQuery = useQuery(ALL_DEVICES)
   const ownersQuery = useQuery(ALL_OWNERS)
   const modelsQuery = useQuery(ALL_MODELS)
@@ -307,6 +310,13 @@ function App() {
     )
   }
 
+  // These only control what the UI shows; the server enforces the real rules
+  const me = meQuery.data?.me
+  const isAdmin = me?.role === 'admin'
+  const canModify = (device) => isAdmin || me?.owner.id === device.owner.id
+  const assignableOwners = ownersQuery.data.allOwners.filter(
+    (owner) => isAdmin || owner.id === me?.owner.id)
+
   const allDevices = devicesQuery.data.allDevices
   const devices = selectedOwnerId
     ? filteredDevicesQuery.data?.getDevicesByOwner ?? []
@@ -324,6 +334,7 @@ function App() {
           <span>StillSafe</span>
         </a>
         <span className="header-note">Security support dashboard</span>
+        <Auth />
       </header>
 
       <div className="page-content" id="top">
@@ -342,14 +353,19 @@ function App() {
               Track support dates and act before your devices become a security risk.
             </p>
           </div>
-          <button
-            className="add-device-button"
-            type="button"
-            onClick={() => setIsAddModalOpen(true)}
-          >
-            <span aria-hidden="true">+</span>
-            Add device
-          </button>
+          {me && (
+            <button
+              className="add-device-button"
+              type="button"
+              onClick={() => {
+                setNewDevice({ ...EMPTY_DEVICE, ownerId: me.owner.id })
+                setIsAddModalOpen(true)
+              }}
+            >
+              <span aria-hidden="true">+</span>
+              Add device
+            </button>
+          )}
         </section>
 
         <section className="summary-section" aria-labelledby="summary-heading">
@@ -406,7 +422,7 @@ function App() {
             <div className="empty-state">
               <span aria-hidden="true">+</span>
               <h3>No devices found</h3>
-              <p>Add a device or choose a different owner.</p>
+              <p>{me ? 'Add a device or choose a different owner.' : 'Log in to add a device.'}</p>
             </div>
           ) : (
             <div className="device-grid">
@@ -478,7 +494,7 @@ function App() {
             <p className="panel-description">Choose an owner and model, then add a recognizable name.</p>
             <DeviceForm
               values={newDevice}
-              owners={ownersQuery.data.allOwners}
+              owners={assignableOwners}
               models={modelsQuery.data.allModels}
               onChange={updateForm(setNewDevice)}
               onSubmit={handleAddDevice}
@@ -507,7 +523,7 @@ function App() {
             {isEditing ? (
               <DeviceForm
                 values={editDevice}
-                owners={ownersQuery.data.allOwners}
+                owners={assignableOwners}
                 models={modelsQuery.data.allModels}
                 onChange={updateForm(setEditDevice)}
                 onSubmit={handleUpdateDevice}
@@ -538,7 +554,11 @@ function App() {
                   </p>
                 )}
 
-                {isConfirmingDelete ? (
+                {!canModify(selectedDevice) ? (
+                  <p className="panel-description">
+                    {me ? 'Only this device’s owner can change it.' : 'Log in to make changes to your devices.'}
+                  </p>
+                ) : isConfirmingDelete ? (
                   <div className="delete-confirmation">
                     <p>Delete “{selectedDevice.nickname}”? This can’t be undone.</p>
                     <div className="form-actions">

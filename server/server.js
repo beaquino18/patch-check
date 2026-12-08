@@ -1,6 +1,12 @@
 import bcrypt from 'bcryptjs'
 import { GraphQLError } from 'graphql';
-import { getUserFromToken, signToken } from './src/auth.js';
+import {
+  getUserFromToken,
+  signToken,
+  requireAuth,
+  requireRole,
+  requireOwnerOrAdmin,
+} from './src/auth.js';
 import 'dotenv/config'
 import mongoose from 'mongoose';
 import Owner from './src/models/Owner.js';
@@ -141,6 +147,12 @@ const resolvers = {
     getDevicesByOwner: async (_, { ownerId }, context) => await context.Device.find({ ownerId }),
     allModels: async (_, __, context) => await context.Model.find(),
     deviceCount: async (_, __, context) => await context.Device.countDocuments(),
+    me: async (_, __, context) =>
+      context.user ? await context.User.findById(context.user.userId) : null,
+  },
+
+  User: {
+    owner: async (parent, __, context) => await context.Owner.findById(parent.ownerId),
   },
 
   Owner: {
@@ -156,12 +168,21 @@ const resolvers = {
     status: async (parent) => getStatus(parent),
   },
   Mutation: {
-    addOwner: async (_, { name }, context) => context.Owner.create({ name}),
-    updateOwner: async (_, { id, name }, context) => 
-      await context.Owner.findByIdAndUpdate(id, { name }, { returnDocument: 'after', runValidators: true }),
-    addModel: async (_, { company, product, version, supportEndsOn }, context) =>
-      await context.Model.create({ company, product, version, supportEndsOn }),
+    addOwner: async (_, { name }, context) => {
+      requireRole(context, 'admin')
+      return await context.Owner.create({ name })
+    },
+    updateOwner: async (_, { id, name }, context) => {
+      requireOwnerOrAdmin(context, id)
+      return await context.Owner.findByIdAndUpdate(id, { name }, { returnDocument: 'after', runValidators: true })
+    },
+    addModel: async (_, { company, product, version, supportEndsOn }, context) => {
+      requireRole(context, 'admin')
+      return await context.Model.create({ company, product, version, supportEndsOn })
+    },
     addDevice: async (_, { nickname, ownerId, modelId, purchasedOn }, context) => {
+      requireOwnerOrAdmin(context, ownerId)
+
       const owner = await context.Owner.findById(ownerId)
       const model = await context.Model.findById(modelId)
 
@@ -176,16 +197,31 @@ const resolvers = {
       return await device
     },
     deleteDevice: async (_, { id }, context) => {
-      const result = await context.Device.findByIdAndDelete(id)
-      return await result !== null
+      requireAuth(context)
+
+      const device = await context.Device.findById(id)
+      if (!device) return false
+      requireOwnerOrAdmin(context, device.ownerId)
+
+      await device.deleteOne()
+      return true
     },
     updateDevice: async (_, { id, nickname, ownerId, modelId, purchasedOn}, context) => {
+      requireAuth(context)
+
+      const device = await context.Device.findById(id)
+      if (!device) return null
+      requireOwnerOrAdmin(context, device.ownerId)
+
       const update = {}
 
       if (nickname !== undefined) update.nickname = nickname
       if (purchasedOn !== undefined) update.purchasedOn = purchasedOn
 
       if (ownerId !== undefined) {
+        // Only admins can move a device to a different owner
+        requireOwnerOrAdmin(context, ownerId)
+
         const owner = await context.Owner.findById(ownerId)
         if (!owner) {
           throw new Error("Owner not found")
@@ -232,6 +268,20 @@ const resolvers = {
       } catch (err) {
         await context.Owner.findByIdAndDelete(owner.id)
         throw err
+      }
+
+      return { token: signToken(user), user }
+    },
+    login: async (_, { email, password }, context) => {
+      const cleanEmail = email.trim().toLowerCase()
+      const user = await context.User.findOne({ email: cleanEmail })
+      const valid = user && await bcrypt.compare(password, user.passwordHash)
+
+      // Same message for both cases, so it doesn't reveal which emails are registered
+      if (!valid) {
+        throw new GraphQLError('Invalid email or password', {
+          extensions: { code: 'UNAUTHENTICATED'},
+        })
       }
 
       return { token: signToken(user), user }

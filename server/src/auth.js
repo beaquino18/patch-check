@@ -30,3 +30,23 @@ export function requireAuth(context) {
 
   return context.user
 }
+
+export function requireRole(context, role) {
+  const user = requireAuth(context)
+
+  if (user.role !== role)
+    throw new GraphQLError('You do not have permission to do that',
+      { extensions: { code: 'FORBIDDEN' }})
+
+  return user
+}
+
+export function requireOwnerOrAdmin(context, ownerId) {
+  const user = requireAuth(context)
+
+  if (user.role !== 'admin' && user.ownerId !== ownerId?.toString())
+    throw new GraphQLError('You can only change your own records',
+      { extensions: { code: 'FORBIDDEN' }})
+
+  return user
+}
