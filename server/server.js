@@ -1,8 +1,18 @@
+import bcrypt from 'bcryptjs'
+import { GraphQLError } from 'graphql';
+import {
+  getUserFromToken,
+  signToken,
+  requireAuth,
+  requireRole,
+  requireOwnerOrAdmin,
+} from './src/auth.js';
 import 'dotenv/config'
 import mongoose from 'mongoose';
 import Owner from './src/models/Owner.js';
 import Model from './src/models/Model.js';
 import Device from './src/models/Device.js';
+import User from './src/models/User.js';
 import { ApolloServer } from "@apollo/server"; 
 import { startStandaloneServer } from '@apollo/server/standalone'
 
@@ -40,6 +50,13 @@ const typeDefs = `#graphql
     model: Model!
   }
 
+  type User {
+    id: ID!
+    email: String!
+    role: String!
+    owner: Owner!
+  }
+
   type Query {
     allOwners: [Owner!]!
     getOwner(id: ID!): Owner
@@ -49,6 +66,7 @@ const typeDefs = `#graphql
     getDevicesByOwner(ownerId: ID!): [Device!]!
     allModels: [Model!]!
     deviceCount: Int!
+    me: User
   }
 
   type Mutation {
@@ -74,6 +92,20 @@ const typeDefs = `#graphql
       modelId: ID
       purchasedOn: String
     ): Device
+    register(
+      name: String!
+      email: String!
+      password: String!
+    ): AuthPayload!
+    login(
+      email: String!,
+      password: String!
+    ): AuthPayload!
+  }
+
+  type AuthPayload {
+    token: String!
+    user: User!
   }
 `
 
@@ -115,6 +147,12 @@ const resolvers = {
     getDevicesByOwner: async (_, { ownerId }, context) => await context.Device.find({ ownerId }),
     allModels: async (_, __, context) => await context.Model.find(),
     deviceCount: async (_, __, context) => await context.Device.countDocuments(),
+    me: async (_, __, context) =>
+      context.user ? await context.User.findById(context.user.userId) : null,
+  },
+
+  User: {
+    owner: async (parent, __, context) => await context.Owner.findById(parent.ownerId),
   },
 
   Owner: {
@@ -130,12 +168,21 @@ const resolvers = {
     status: async (parent) => getStatus(parent),
   },
   Mutation: {
-    addOwner: async (_, { name }, context) => context.Owner.create({ name}),
-    updateOwner: async (_, { id, name }, context) => 
-      await context.Owner.findByIdAndUpdate(id, { name }, { returnDocument: 'after', runValidators: true }),
-    addModel: async (_, { company, product, version, supportEndsOn }, context) =>
-      await context.Model.create({ company, product, version, supportEndsOn }),
+    addOwner: async (_, { name }, context) => {
+      requireRole(context, 'admin')
+      return await context.Owner.create({ name })
+    },
+    updateOwner: async (_, { id, name }, context) => {
+      requireOwnerOrAdmin(context, id)
+      return await context.Owner.findByIdAndUpdate(id, { name }, { returnDocument: 'after', runValidators: true })
+    },
+    addModel: async (_, { company, product, version, supportEndsOn }, context) => {
+      requireRole(context, 'admin')
+      return await context.Model.create({ company, product, version, supportEndsOn })
+    },
     addDevice: async (_, { nickname, ownerId, modelId, purchasedOn }, context) => {
+      requireOwnerOrAdmin(context, ownerId)
+
       const owner = await context.Owner.findById(ownerId)
       const model = await context.Model.findById(modelId)
 
@@ -150,16 +197,31 @@ const resolvers = {
       return await device
     },
     deleteDevice: async (_, { id }, context) => {
-      const result = await context.Device.findByIdAndDelete(id)
-      return await result !== null
+      requireAuth(context)
+
+      const device = await context.Device.findById(id)
+      if (!device) return false
+      requireOwnerOrAdmin(context, device.ownerId)
+
+      await device.deleteOne()
+      return true
     },
     updateDevice: async (_, { id, nickname, ownerId, modelId, purchasedOn}, context) => {
+      requireAuth(context)
+
+      const device = await context.Device.findById(id)
+      if (!device) return null
+      requireOwnerOrAdmin(context, device.ownerId)
+
       const update = {}
 
       if (nickname !== undefined) update.nickname = nickname
       if (purchasedOn !== undefined) update.purchasedOn = purchasedOn
 
       if (ownerId !== undefined) {
+        // Only admins can move a device to a different owner
+        requireOwnerOrAdmin(context, ownerId)
+
         const owner = await context.Owner.findById(ownerId)
         if (!owner) {
           throw new Error("Owner not found")
@@ -176,6 +238,53 @@ const resolvers = {
       }
       
       return await context.Device.findByIdAndUpdate(id, update, { returnDocument: 'after', runValidators: true })
+    },
+    register: async (_, { name, email, password }, context) => {
+      const cleanEmail = email.trim().toLowerCase()
+
+      if (password.length < 8) {
+        throw new GraphQLError('Password must be at least 8 characters', {
+          extensions: { code: 'BAD_USER_INPUT'},
+        })
+      }
+
+      const existing = await context.User.findOne({ email: cleanEmail })
+      if (existing) {
+        throw new GraphQLError('That email is already registered', {
+          extensions: { code: 'BAD_USER_INPUT'},
+        })
+      }
+
+      const passwordHash = await bcrypt.hash(password, 10)
+      const owner = await context.Owner.create({ name })
+
+      let user
+      try {
+        user = await context.User.create({
+          email: cleanEmail,
+          passwordHash,
+          ownerId: owner.id,
+        })
+      } catch (err) {
+        await context.Owner.findByIdAndDelete(owner.id)
+        throw err
+      }
+
+      return { token: signToken(user), user }
+    },
+    login: async (_, { email, password }, context) => {
+      const cleanEmail = email.trim().toLowerCase()
+      const user = await context.User.findOne({ email: cleanEmail })
+      const valid = user && await bcrypt.compare(password, user.passwordHash)
+
+      // Same message for both cases, so it doesn't reveal which emails are registered
+      if (!valid) {
+        throw new GraphQLError('Invalid email or password', {
+          extensions: { code: 'UNAUTHENTICATED'},
+        })
+      }
+
+      return { token: signToken(user), user }
     }
   }
 }
@@ -183,7 +292,10 @@ const resolvers = {
 const server = new ApolloServer({ typeDefs, resolvers })
 const { url } = await startStandaloneServer(server, {
   listen: { port:4000 },
-  context: async () => ({ Owner, Model, Device })
+  context: async ({ req }) => ({ 
+    Owner, Model, Device, User,
+    user: getUserFromToken(req.headers.authorization),
+  })
 })
 
 console.log(`Server ready at: ${url}`)
