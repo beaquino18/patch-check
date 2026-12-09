@@ -2,46 +2,8 @@ import { gql } from '@apollo/client'
 import { useState } from 'react'
 import { useMutation, useQuery } from '@apollo/client/react'
 import Auth from './Auth.jsx'
-import { ME } from './queries'
+import { ME, DEVICE_FIELDS, DEVICES_CONNECTION, STATUS_COUNTS } from './queries'
 import './App.css'
-
-const DEVICE_FIELDS = gql`
-  fragment DeviceFields on Device {
-    id
-    nickname
-    purchasedOn
-    owner {
-      id
-      name
-    }
-    model {
-      id
-      company
-      product
-      version
-      supportEndsOn
-      status
-    }
-  }
-`
-
-const ALL_DEVICES = gql`
-  query AllDevices {
-    allDevices {
-      ...DeviceFields
-    }
-  }
-  ${DEVICE_FIELDS}
-`
-
-const DEVICES_BY_OWNER = gql`
-  query DevicesByOwner($ownerId: ID!) {
-    getDevicesByOwner(ownerId: $ownerId) {
-      ...DeviceFields
-    }
-  }
-  ${DEVICE_FIELDS}
-`
 
 const ADD_DEVICE = gql`
   mutation AddDevice(
@@ -111,6 +73,9 @@ const ALL_MODELS = gql`
   }
 `
 
+const PAGE_SIZE = 12
+const REFETCH_AFTER_CHANGE = ['DevicesConnection', 'StatusCounts']
+
 const STATUS_DETAILS = {
   SUPPORTED: { label: 'Supported', description: 'Receiving security updates' },
   ENDING_SOON: { label: 'Ending soon', description: 'Plan an upgrade soon' },
@@ -145,51 +110,25 @@ function App() {
   const [isEditing, setIsEditing] = useState(false)
   const [isConfirmingDelete, setIsConfirmingDelete] = useState(false)
   const [actionError, setActionError] = useState(null)
+  const [isLoadingMore, setIsLoadingMore] = useState(false)
 
   const meQuery = useQuery(ME)
-  const devicesQuery = useQuery(ALL_DEVICES)
+  const ownerVars = { ownerId: selectedOwnerId || null }
+  const devicesQuery = useQuery(DEVICES_CONNECTION, {
+    variables: { first: PAGE_SIZE, ...ownerVars },
+  })
+  const countsQuery = useQuery(STATUS_COUNTS, { variables: ownerVars })
   const ownersQuery = useQuery(ALL_OWNERS)
   const modelsQuery = useQuery(ALL_MODELS)
-  const filteredDevicesQuery = useQuery(DEVICES_BY_OWNER, {
-    variables: { ownerId: selectedOwnerId },
-    skip: !selectedOwnerId,
-  })
 
+  // New devices sort to the top, so refetching the first page picks them up
   const [addDevice, addDeviceResult] = useMutation(ADD_DEVICE, {
-    update(cache, { data }) {
-      cache.modify({
-        fields: {
-          allDevices(existing = []) {
-            const newRef = cache.writeFragment({
-              data: data.addDevice,
-              fragment: DEVICE_FIELDS,
-            })
-            return [...existing, newRef]
-          },
-          getDevicesByOwner(existing = [], { storeFieldName }) {
-            // only touch the list for this device's owner
-            if (!storeFieldName.includes(data.addDevice.owner.id)) return existing
-            const newRef = cache.writeFragment({
-              data: data.addDevice,
-              fragment: DEVICE_FIELDS,
-            })
-            return [...existing, newRef]
-          }
-        }
-      })
-    }
+    refetchQueries: REFETCH_AFTER_CHANGE,
   })
   const [updateDevice, updateDeviceResult] = useMutation(UPDATE_DEVICE)
 
   const [deleteDevice, deleteDeviceResult] = useMutation(DELETE_DEVICE, {
-    update(cache, _result, { variables }) {
-      // Build the cache key for the device deleted
-      const key = cache.identify({ __typename: 'Device', id: variables.id })
-      // Removes the entry from the cache
-      cache.evict({ id: key }) 
-      // Removes any cached objects that nothing points to anymore
-      cache.gc()
-    }
+    refetchQueries: REFETCH_AFTER_CHANGE,
   })
 
   function openDevice(device) {
@@ -208,12 +147,25 @@ function App() {
     devicesQuery.loading ||
     ownersQuery.loading ||
     modelsQuery.loading ||
-    (selectedOwnerId && filteredDevicesQuery.loading)
+    countsQuery.loading
   const error =
     devicesQuery.error ||
     ownersQuery.error ||
     modelsQuery.error ||
-    filteredDevicesQuery.error
+    countsQuery.error
+
+  async function handleLoadMore() {
+    setIsLoadingMore(true)
+    try {
+      await devicesQuery.fetchMore({
+        variables: { after: pageInfo.endCursor },
+      })
+    } catch (error) {
+      setActionError(`Could not load more devices: ${error.message}`)
+    } finally {
+      setIsLoadingMore(false)
+    }
+  }
 
   function closeAddModal() {
     setIsAddModalOpen(false)
@@ -238,25 +190,10 @@ function App() {
 
   function handleAddDevice(event) {
     event.preventDefault()
-    const owner = ownersQuery.data.allOwners.find(
-      (o) => o.id === newDevice.ownerId)
-    const model = modelsQuery.data.allModels.find(
-      (m) => m.id === newDevice.modelId)
-
     addDevice({
       variables: {
         ...newDevice,
         purchasedOn: newDevice.purchasedOn || null,
-      },
-      optimisticResponse: {
-        addDevice: {
-          __typename: 'Device',
-          id: `temp-${Date.now()}`,
-          nickname: newDevice.nickname,
-          purchasedOn: newDevice.purchasedOn || null,
-          owner,
-          model,
-        }
       }
     }).catch((error) => setActionError(`Could not add device: ${error.message}`))
     
@@ -280,7 +217,6 @@ function App() {
   function handleDeleteDevice() {
     deleteDevice({ 
       variables: { id: selectedDevice.id },
-      optimisticResponse: { deleteDevice: true },
     }).catch((error) => setActionError(`Could not delete device: ${error.message}`))
     closeDrawer()
   }
@@ -317,14 +253,11 @@ function App() {
   const assignableOwners = ownersQuery.data.allOwners.filter(
     (owner) => isAdmin || owner.id === me?.owner.id)
 
-  const allDevices = devicesQuery.data.allDevices
-  const devices = selectedOwnerId
-    ? filteredDevicesQuery.data?.getDevicesByOwner ?? []
-    : allDevices
-  const statusCounts = Object.keys(STATUS_DETAILS).reduce((counts, status) => {
-    counts[status] = devices.filter((device) => device.model.status === status).length
-    return counts
-  }, {})
+  const { edges, pageInfo } = devicesQuery.data.devicesConnection
+  const devices = edges.map((edge) => edge.node)
+  const statusCounts = Object.fromEntries(
+    countsQuery.data.statusCounts.map(({ status, count }) => [status, count]))
+  const totalDevices = Object.values(statusCounts).reduce((sum, n) => sum + n, 0)
 
   return (
     <main className="app-shell">
@@ -374,7 +307,7 @@ function App() {
               <p className="eyebrow">At a glance</p>
               <h2 id="summary-heading">Support overview</h2>
             </div>
-            <p>{devices.length} {devices.length === 1 ? 'device' : 'devices'} shown</p>
+            <p>{devices.length} of {totalDevices} {totalDevices === 1 ? 'device' : 'devices'} shown</p>
           </div>
 
           <div className="summary-grid">
@@ -474,6 +407,19 @@ function App() {
                   </article>
                 )
               })}
+            </div>
+          )}
+
+          {pageInfo.hasNextPage && (
+            <div className="load-more">
+              <button
+                className="secondary-button"
+                type="button"
+                disabled={isLoadingMore}
+                onClick={handleLoadMore}
+              >
+                {isLoadingMore ? 'Loading...' : 'Load more'}
+              </button>
             </div>
           )}
         </section>

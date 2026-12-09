@@ -23,3 +23,13 @@ filter (`Owner.devices`, `getDevicesByOwner`, `getDevicesByStatus`) searches Dev
 
 Required: `name`, `company`, `product`, `version`, `nickname`, `ownerId`, `modelId`.
 Length limits (`maxlength: 60`) on text fields. Dates must match `YYYY-MM-DD`.
+
+## Pagination
+
+`Device` is the list that grows fastest (every user keeps adding devices), so it is the one we paginate.
+We use **cursor pagination** (`devicesConnection`, Relay-style edges/`pageInfo`) because the inventory
+changes while people use it: with offset paging, adding or deleting a device shifts every later page and
+causes duplicated or skipped rows, and large offsets get slower. Cursors keep paging stable and the UI is a
+"Load more" button, so page-number jumps aren't needed. Newest devices come first (sorted by `_id` descending).
+`devicesPage` (offset) is also available for comparison. Summary counts come from a separate `statusCounts`
+query so they cover all devices, not just the loaded page.

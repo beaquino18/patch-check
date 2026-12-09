@@ -50,6 +50,32 @@ const typeDefs = `#graphql
     model: Model!
   }
 
+  type DevicePage {
+    items: [Device!]!
+    total: Int!
+    hasMore: Boolean!
+  }
+
+  type DeviceEdge {
+    node: Device!
+    cursor: String!
+  }
+
+  type PageInfo {
+    hasNextPage: Boolean!
+    endCursor: String
+  }
+
+  type DeviceConnection {
+    edges: [DeviceEdge!]!
+    pageInfo: PageInfo!
+  }
+
+  type StatusCount {
+    status: SupportStatus!
+    count: Int!
+  }
+
   type User {
     id: ID!
     email: String!
@@ -66,6 +92,9 @@ const typeDefs = `#graphql
     getDevicesByOwner(ownerId: ID!): [Device!]!
     allModels: [Model!]!
     deviceCount: Int!
+    devicesPage(limit: Int = 10, offset: Int = 0, ownerId: ID): DevicePage!
+    devicesConnection(first: Int = 10, after: String, ownerId: ID): DeviceConnection!
+    statusCounts(ownerId: ID): [StatusCount!]!
     me: User
   }
 
@@ -132,6 +161,19 @@ function getStatus(model) {
   return "SUPPORTED"
 }
 
+// Cursors are opaque to clients: base64 of the last device's _id
+const encodeCursor = (id) => Buffer.from(id.toString()).toString('base64')
+function decodeCursor(cursor) {
+  const id = Buffer.from(cursor, 'base64').toString()
+  if (!mongoose.isValidObjectId(id)) {
+    throw new GraphQLError('Invalid cursor', {
+      extensions: { code: 'BAD_USER_INPUT' },
+    })
+  }
+  return id
+}
+const clamp = (n, min, max) => Math.min(Math.max(n, min), max)
+
 const resolvers = {
   Query: {
     allOwners: async (_, __, context) => await context.Owner.find(),
@@ -147,6 +189,53 @@ const resolvers = {
     getDevicesByOwner: async (_, { ownerId }, context) => await context.Device.find({ ownerId }),
     allModels: async (_, __, context) => await context.Model.find(),
     deviceCount: async (_, __, context) => await context.Device.countDocuments(),
+    devicesPage: async (_, { limit, offset, ownerId }, context) => {
+      const safeLimit = clamp(limit, 1, 50)
+      const safeOffset = Math.max(offset, 0)
+      const filter = ownerId ? { ownerId } : {}
+
+      const [items, total] = await Promise.all([
+        context.Device.find(filter).sort({ _id: -1 }).skip(safeOffset).limit(safeLimit),
+        context.Device.countDocuments(filter),
+      ])
+
+      return { items, total, hasMore: safeOffset + items.length < total }
+    },
+    devicesConnection: async (_, { first, after, ownerId }, context) => {
+      const limit = clamp(first, 1, 50)
+      const filter = ownerId ? { ownerId } : {}
+      // Newest first, so the cursor continues with smaller _ids
+      if (after) filter._id = { $lt: decodeCursor(after) }
+
+      // Fetch one extra to learn whether another page exists
+      const docs = await context.Device.find(filter).sort({ _id: -1 }).limit(limit + 1)
+      const hasNextPage = docs.length > limit
+      const page = docs.slice(0, limit)
+
+      return {
+        edges: page.map((device) => ({ node: device, cursor: encodeCursor(device.id) })),
+        pageInfo: {
+          hasNextPage,
+          endCursor: page.length ? encodeCursor(page[page.length - 1].id) : null,
+        },
+      }
+    },
+    statusCounts: async (_, { ownerId }, context) => {
+      const filter = ownerId ? { ownerId } : {}
+      const models = await context.Model.find()
+      const statusByModel = new Map(models.map((m) => [m.id, getStatus(m)]))
+      const counts = { SUPPORTED: 0, ENDING_SOON: 0, UNSUPPORTED: 0, UNKNOWN: 0 }
+
+      const perModel = await context.Device.aggregate([
+        { $match: filter.ownerId ? { ownerId: new mongoose.Types.ObjectId(ownerId) } : {} },
+        { $group: { _id: '$modelId', count: { $sum: 1 } } },
+      ])
+      for (const { _id, count } of perModel) {
+        const status = statusByModel.get(_id.toString())
+        if (status) counts[status] += count
+      }
+      return Object.entries(counts).map(([status, count]) => ({ status, count }))
+    },
     me: async (_, __, context) =>
       context.user ? await context.User.findById(context.user.userId) : null,
   },
