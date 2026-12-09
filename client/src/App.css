@@ -674,3 +674,9 @@
     padding: 13px;
   }
 }
+
+.load-more {
+  display: flex;
+  justify-content: center;
+  margin-top: 1.5rem;
+}

@@ -29,3 +29,51 @@ export const REGISTER = gql`
     }
   }
 `
+
+export const DEVICE_FIELDS = gql`
+  fragment DeviceFields on Device {
+    id
+    nickname
+    purchasedOn
+    owner {
+      id
+      name
+    }
+    model {
+      id
+      company
+      product
+      version
+      supportEndsOn
+      status
+    }
+  }
+`
+
+export const DEVICES_CONNECTION = gql`
+  query DevicesConnection($first: Int, $after: String, $ownerId: ID) {
+    devicesConnection(first: $first, after: $after, ownerId: $ownerId) {
+      edges {
+        cursor
+        node {
+          ...DeviceFields
+        }
+      }
+      pageInfo {
+        hasNextPage
+        endCursor
+      }
+    }
+  }
+  ${DEVICE_FIELDS}
+`
+
+export const STATUS_COUNTS = gql`
+  query StatusCounts($ownerId: ID) {
+    statusCounts(ownerId: $ownerId) {
+      status
+      count
+    }
+    deviceCount
+  }
+`
